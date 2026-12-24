@@ -13,6 +13,50 @@
 
 The MVP does **not** yet include Google OAuth, billing, an interactive drag-to-edit timeline, automatic silence removal/jump cuts, subject-aware reframing, transitions/B-roll, thumbnail generation, the publishing assistant, or multi-platform publishing. Those features are not represented as working controls. Current style options affect FFmpeg rendering profiles; AI moment suggestions are reviewable and do not yet drive automatic cuts.
 
+## Architecture and integrations
+
+```mermaid
+flowchart TD
+    creator([Creator]) --> ui["React + TypeScript frontend<br/>Vite"]
+    ui -->|"JSON and multipart requests<br/>Bearer access token"| api["FastAPI API"]
+
+    api <-->|"users, projects, videos,<br/>jobs and analysis metadata"| mongo[("MongoDB Atlas")]
+    api -->|"store uploaded original"| s3[("Private S3 bucket<br/>originals and exports")]
+    api -->|"enqueue analysis/render job"| redis[("Redis")]
+    redis -->|"Celery task"| worker["Celery worker"]
+
+    worker <-->|"read original / write export"| s3
+    worker <-->|"job state and analysis"| mongo
+    worker --> whisper["Whisper<br/>speech transcription"]
+    worker --> scenes["PySceneDetect<br/>scene boundaries"]
+    worker --> ollama["Ollama<br/>summary and edit suggestions"]
+    worker --> ffmpeg["FFmpeg / FFprobe<br/>render and media metadata"]
+
+    api -->|"15-minute signed preview/download URL"| ui
+    ui -->|"play or download media"| s3
+```
+
+MongoDB stores application metadata, not video bytes. Uploaded videos and rendered MP4s stay in private object storage; the API grants the browser short-lived signed URLs after checking the requesting user's access. In development-only local storage mode, files are written under `.local-storage` and FastAPI background tasks replace the S3/Celery path.
+
+### End-to-end flow
+
+1. The frontend registers or signs in through the API and sends a bearer token with authenticated requests. The API checks user ownership for project, video, analysis, and export operations.
+2. The frontend sends an upload as multipart form data. The API validates the file, probes its metadata with FFprobe, stores the original in S3, and saves the video and queued job records in MongoDB.
+3. The API dispatches analysis to Celery through Redis. The worker downloads the original, detects scenes with PySceneDetect, transcribes speech with Whisper, and asks Ollama for a structured summary, candidate moments, and recommendations. Results and job status are saved in MongoDB.
+4. On export, the worker downloads the original again, applies the selected aspect ratio/style and available captions with FFmpeg, stores the rendered MP4, and records the result key and job status.
+5. The frontend polls job status through the API. For playback or download, it requests a time-limited signed URL and fetches the media directly from S3.
+
+### Integration settings
+
+| Integration | Purpose | Configuration |
+| --- | --- | --- |
+| Frontend ↔ API | API origin and browser CORS access | Set `VITE_API_URL` at frontend build time and add the frontend origin to `CORS_ORIGINS`. |
+| MongoDB Atlas | Accounts, projects, video metadata, analysis, and job state | `MONGODB_URL`, `DATABASE_NAME`; keep transactions enabled for Atlas. |
+| Private Amazon S3 | Original uploads and rendered exports | `STORAGE_BACKEND=s3`, `S3_BUCKET`, `AWS_REGION`, and AWS credentials or an instance/task role. Keep the bucket private. |
+| Redis + Celery | Background analysis and render queue | `REDIS_URL`; Compose starts Redis and the worker. |
+| Ollama | Structured video summary and editing suggestions | `OLLAMA_BASE_URL`, `OLLAMA_MODEL`; pull the configured model separately. |
+| Worker media tools | Speech transcription, scene detection, probing, and rendering | `WHISPER_MODEL`; PySceneDetect and FFmpeg/FFprobe run in the backend worker environment. |
+
 For a local-only development session without AWS or Redis, set `STORAGE_BACKEND=local` and `LOCAL_STORAGE_DIRECTORY=./.local-storage`. The API refuses local storage when `ENVIRONMENT` is not `development`. Local files stay outside MongoDB, are served through short-lived signed URLs, and processing runs as in-process FastAPI background tasks (so it stops if the API process exits). If your local MongoDB is a standalone server, set `MONGODB_TRANSACTIONS_ENABLED=false`; Atlas deployments should keep transactions enabled. S3 and Celery/Redis remain the defaults and required production storage/queue backends.
 
 ## Local setup
